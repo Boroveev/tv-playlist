@@ -5,6 +5,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: write
+  actions: write
 concurrency:
   group: refresh
   cancel-in-progress: false
@@ -29,3 +30,44 @@ jobs:
           else
             echo "no changes"
           fi
+
+  # Keep the scheduled trigger alive: GitHub disables scheduled workflows in a public repo
+  # after 60 days without repository activity. Two independent measures, both cheap:
+  #  1) call the "enable workflow" API (no-op when active);
+  #  2) if the newest commit on main is >= 25 days old, push a small heartbeat commit
+  #     (file .github/heartbeat) so there is always a commit well before day 60.
+  keepalive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: main
+      - name: Re-enable scheduled workflow (no-op if active)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -X PUT "repos/${GITHUB_REPOSITORY}/actions/workflows/refresh.yml/enable" \
+            && echo "enable API ok" || echo "::warning::enable API call failed"
+          gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/refresh.yml" --jq '"workflow state: \(.state)"' || true
+      - name: Heartbeat commit if main is quiet for >= 25 days
+        run: |
+          set -euo pipefail
+          git fetch -q origin main
+          last=$(git log -1 --format=%ct origin/main)
+          age=$(( ( $(date +%s) - last ) / 86400 ))
+          echo "newest commit on main: ${age} days ago"
+          if [ "$age" -lt 25 ]; then echo "recent activity - no heartbeat needed"; exit 0; fi
+          git checkout -q -B main origin/main
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          date -u +%FT%TZ > .github/heartbeat
+          git add .github/heartbeat
+          git commit -qm "chore: keepalive heartbeat ($(date -u +%F))"
+          git pull -q --rebase origin main || true
+          git push -q origin HEAD:main
+          echo "heartbeat committed"
