@@ -1,0 +1,75 @@
+# Remote manual fix WITHOUT the Mac.
+# Open an issue in this repo (from the box: cursor-github connector -> create_issue) whose title starts with
+#   "apply-playlist"  and whose body contains the full new playlist inside a ``` code block.
+# This workflow (running with the repo's own GITHUB_TOKEN) validates it and commits it as ru.m3u8 on main.
+# Safety: only issues opened by the repo owner are applied; the playlist must start with #EXTM3U,
+# have >= 25 channels and contain no LAN/localhost URLs.
+name: apply-playlist
+on:
+  issues:
+    types: [opened, edited]
+permissions:
+  contents: write
+  issues: write
+jobs:
+  apply:
+    if: >-
+      startsWith(github.event.issue.title, 'apply-playlist') &&
+      github.event.issue.user.login == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Extract and validate playlist from issue body
+        env:
+          ISSUE_BODY: ${{ github.event.issue.body }}
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+          body = os.environ.get('ISSUE_BODY') or ''
+          m = re.search(r'```[^\n]*\n(.*?)```', body, re.S)
+          text = (m.group(1) if m else body).strip() + '\n'
+          lines = text.splitlines()
+          errs = []
+          if not lines or not lines[0].startswith('#EXTM3U'):
+              errs.append('does not start with #EXTM3U')
+          n = sum(1 for l in lines if l.startswith('#EXTINF'))
+          if n < 25:
+              errs.append(f'only {n} channels (< 25)')
+          urls = [l.strip() for l in lines if l.strip() and not l.startswith('#')]
+          bad = [u for u in urls if re.search(r'192\.168\.|localhost|127\.0\.0\.1|://10\.|://172\.(1[6-9]|2\d|3[01])\.', u)]
+          if bad:
+              errs.append(f'{len(bad)} LAN/localhost URLs')
+          if len(urls) != n:
+              errs.append(f'{n} EXTINF but {len(urls)} URLs')
+          if errs:
+              print('REJECTED: ' + '; '.join(errs)); open('/tmp/reject','w').write('; '.join(errs)); sys.exit(0)
+          open('ru.m3u8', 'w', encoding='utf-8').write(text)
+          print(f'accepted: {n} channels')
+          PY
+      - name: Commit if changed
+        id: commit
+        run: |
+          git config user.name "playlist-bot"
+          git config user.email "playlist-bot@users.noreply.github.com"
+          if [ -f /tmp/reject ]; then echo "result=rejected" >> "$GITHUB_OUTPUT"; exit 0; fi
+          if git diff --quiet -- ru.m3u8; then echo "no changes"; echo "result=nochange" >> "$GITHUB_OUTPUT"; exit 0; fi
+          git add ru.m3u8
+          git commit -qm "apply ru.m3u8 from issue #${{ github.event.issue.number }} (remote fix from box)"
+          git pull -q --rebase origin main || true
+          git push -q origin HEAD:main
+          echo "result=committed" >> "$GITHUB_OUTPUT"
+          git log -1 --format=%h
+      - name: Report back on the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          case "${{ steps.commit.outputs.result }}" in
+            committed) msg="✅ ru.m3u8 updated on main (commit $(git log -1 --format=%h)). raw.githubusercontent CDN may cache up to ~5 min." ;;
+            nochange)  msg="ℹ️ The submitted playlist is identical to ru.m3u8 on main — nothing committed." ;;
+            *)         msg="❌ Rejected: $(cat /tmp/reject)" ;;
+          esac
+          gh issue comment ${{ github.event.issue.number }} --repo "$GITHUB_REPOSITORY" --body "$msg" || true
+          gh issue close ${{ github.event.issue.number }} --repo "$GITHUB_REPOSITORY" || true
