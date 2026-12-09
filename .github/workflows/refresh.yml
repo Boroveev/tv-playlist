@@ -1,0 +1,31 @@
+name: refresh-playlist
+on:
+  schedule:
+    - cron: '17 */3 * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: refresh
+  cancel-in-progress: false
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ffmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg curl
+      - name: Refresh playlist (geo-neutral maintenance only)
+        run: python3 refresh_ci.py
+      - name: Commit if changed
+        run: |
+          git config user.name "playlist-bot"
+          git config user.email "playlist-bot@users.noreply.github.com"
+          if ! git diff --quiet -- ru.m3u8; then
+            git add ru.m3u8
+            git commit -m "refresh ru.m3u8 ($(date -u +%F\ %H:%M) UTC, runner)"
+            git push
+          else
+            echo "no changes"
+          fi
